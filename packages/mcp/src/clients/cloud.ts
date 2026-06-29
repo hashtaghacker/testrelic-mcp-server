@@ -1,4 +1,5 @@
 import type { ServiceClient } from "./http.js";
+import { NotFoundError } from "../errors.js";
 import type {
   ActiveAlert,
   AmplitudeSession,
@@ -255,8 +256,19 @@ export function cloudOps(client: ServiceClient) {
       return { data: runs, total, next_cursor: next };
     },
     async getRun(runId: string): Promise<TestRun> {
-      const r = await client.get<{ run: PlatformRun }>(`/runs/${encodeURIComponent(runId)}`);
-      return toRun(r.run);
+      // The platform's GET /runs/:id returns the run object DIRECTLY (the same
+      // RunResponse the dashboard consumes); some shapes wrap it as { run }.
+      // Tolerate both so a real (e.g. SDK-uploaded) run resolves instead of
+      // dereferencing `undefined` from a missing `.run` envelope and surfacing
+      // as a phantom "run not found" in diagnose/heal/replay/compare.
+      const r = await client.get<{ run?: PlatformRun } & Partial<PlatformRun>>(
+        `/runs/${encodeURIComponent(runId)}`,
+      );
+      const raw = (r?.run ?? r) as PlatformRun | undefined;
+      if (!raw?.runId) {
+        throw new NotFoundError(`Run ${runId} not found or not accessible to this token.`);
+      }
+      return toRun(raw);
     },
     async getRunTests(repoId: string, runId: string): Promise<PlatformRunTests> {
       return client.get<PlatformRunTests>(
@@ -274,8 +286,15 @@ export function cloudOps(client: ServiceClient) {
         `/repos/${encodeURIComponent(repoId)}/runs/${encodeURIComponent(runId)}/tests/${encodeURIComponent(testId)}`,
       );
     },
-    getRunTimeline(runId: string): Promise<{ timeline: Array<Record<string, unknown>> }> {
-      return client.get(`/runs/${encodeURIComponent(runId)}/timeline`);
+    async getRunTimeline(runId: string): Promise<{ timeline: Array<Record<string, unknown>> }> {
+      // GET /runs/:id/timeline returns { steps, total, runId } — NOT { timeline }.
+      // Normalize to { timeline } (accepting either field name) so downstream
+      // callers never read `undefined.filter(...)` when only `steps` is present.
+      const r = await client.get<Record<string, unknown>>(
+        `/runs/${encodeURIComponent(runId)}/timeline`,
+      );
+      const rows = (r?.timeline ?? r?.steps ?? []) as Array<Record<string, unknown>>;
+      return { timeline: Array.isArray(rows) ? rows : [] };
     },
     getRunArtifacts(runId: string): Promise<{ run_id: string; artifacts: Array<{ kind: string; url: string; note?: string }> }> {
       return client.get(`/runs/${encodeURIComponent(runId)}/artifacts`);
@@ -350,9 +369,13 @@ export function legacyTestRelicAdapter(cloud: CloudOps) {
       // Synthesize failures by asking the platform for run tests across all repos.
       // We don't know repoId here; use org-wide timeline as a fallback.
       const timeline = await cloud.getRunTimeline(runId).catch(() => ({ timeline: [] as Array<Record<string, unknown>> }));
+      // Defensive: getRunTimeline already normalizes to an array, but never let a
+      // malformed shape reach `.filter` (this was the "Cannot read properties of
+      // undefined (reading 'filter')" crash in tr_replay_failure).
+      const rows = Array.isArray(timeline?.timeline) ? timeline.timeline : [];
       return {
         run_id: runId,
-        failures: timeline.timeline
+        failures: rows
           .filter((t) => String(t.status ?? "").toLowerCase() === "failed")
           .map((t) => ({
             test_id: String(t.testId ?? t.id ?? ""),
